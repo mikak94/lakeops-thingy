@@ -8,7 +8,7 @@ Before touching any logic, I switched the crate to edition 2024, ran `cargo fmt`
 |----------|------------|------------------|-----|
 | INC-1 | `try_increment` checks the cap and increments `running` as separate steps, so concurrent admissions overwrite each other | `concurrent_admission_respects_cap_and_returns_to_zero` | Claim the slot with one compare-and-swap |
 | INC-2 | `available()` computes `max_running - running`, which underflows once the cap is cut below the running count | `cap_cut_below_running_routes_to_idle_cluster` | Saturate at 0 free slots |
-| INC-3 | | | |
+| INC-3 | `try_acquire` claims a slot on one cluster and gives up if it loses the race; ties always go to the same cluster, so concurrent callers herd onto it | `no_busy_while_group_has_free_slots` | Random start for tie-breaks, rescan after a lost claim |
 | INC-4 | | | |
 
 All tests are in `tests/incidents.rs`. I wrote each one first and watched it fail on the code as it was, then made the fix.
@@ -38,6 +38,25 @@ The same underflow is also part of INC-1's wedge: once `running` had wrapped, `a
 
 **Test.** In `cap_cut_below_running_routes_to_idle_cluster`, a busy cluster has 40 running and gets cut to 10, while an idle cluster gets raised to 10. The next 10 queries must go to the idle cluster, and the 11th gets Busy because the group really is full now. The busy cluster only takes traffic again once it has drained below its new cap. On the old code the debug build panicked with "attempt to subtract with overflow", and the release build returned Busy on the very first query after the cut.
 
+### INC-3: Busy with free capacity
+
+**Root cause.** `try_acquire` took a snapshot of every cluster's free slots, picked one with `max_by_key`, and tried to claim a slot on it exactly once. Two things made that fail under load:
+
+- **Herding.** `max_by_key` returns the *last* maximum. When loads are equal, which is the common case, every concurrent caller picks the same cluster.
+- **No fallback.** Only one caller can win that cluster's last slot. Everyone else got Busy, even with other clusters in the group free. That's what the load test saw: Busy errors while the dashboard showed free slots.
+
+The missing fallback also made INC-2 worse in production: one bad pick was enough for a Busy, even though other clusters were idle.
+
+**Fix.** I rewrote the scan in `try_acquire`:
+
+- It starts from a random cluster, so each caller breaks ties differently.
+- It claims with the compare-and-swap `try_increment`.
+- If another caller filled the chosen cluster first, it rescans with fresh counts. The full cluster now reads as 0 free and drops out on its own. After one failed claim per cluster it returns Busy, and each of those failures means that cluster really was full at that moment.
+
+I also dropped the copy into a `Candidate` and the lookup back by name; the scan works on the cluster states directly.
+
+**Test.** `no_busy_while_group_has_free_slots` runs 500 rounds. Each round builds a fresh group of 8 clusters with a cap of 1 each, and releases 8 threads together through a barrier, each calling `try_acquire` once. All 8 must be admitted. The old code failed in round 0 or 1 on every run I tried, with 1 to 4 of the 8 callers getting Busy.
+
 ## Part 2: Performance
 
 Machine (CPU and core count): Apple M3 Pro, 12 cores (6 performance, 6 efficiency).
@@ -55,6 +74,28 @@ Changes, and why each one helps (or didn't):
 -
 
 Selection policy, and why:
+
+`try_acquire` admits to the cluster with the **most free slots** (`max_running − running`, as an absolute number). I break ties at random, and a claim that loses a race leads to a rescan, up to one attempt per cluster.
+
+- **Most free slots, not lowest utilization.** That was already the documented contract ("the candidate with the most free slots wins"), and it sends work where the most absolute headroom is. A cluster with 30 of 100 slots free can absorb more than one with 5 of 10 free, even though the second is less utilized. I didn't want to change routing behavior as part of a bug fix.
+- **A full scan rather than power-of-two-choices.** Power-of-two-choices samples two random clusters and takes the less loaded one; it's O(1) and also avoids herding. With groups of about 8 clusters, a full scan is 8 reads of memory other cores rarely write, and it finds the actual least-loaded cluster. I'd switch if groups grew to dozens of clusters.
+- **Not round-robin.** It ignores load and caps, so it overloads small clusters and underuses big ones.
+- **Rescan after a lost race, bounded by the cluster count.** A failed claim means someone else took that cluster's last slot, so the next scan sees it full and skips it. Stopping after one attempt per cluster means Busy only comes back when every cluster was seen full.
+
+Why random tie-breaking. Ties are the common case: idle clusters, equal caps, and in the bench every cluster sits at 0. How a tie is broken decides whether concurrent callers spread out or pile onto one cluster.
+
+| Option | Problem |
+|---|---|
+| Deterministic, e.g. first or last cluster (the original) | every caller herds onto the same cluster: compare-and-swap contention, and false Busy near the cap |
+| Round-robin through a shared `AtomicUsize` | spreads callers, but adds a contended write to one shared cache line on every acquire |
+| Round-robin through a per-thread counter | no shared state, but threads that start together move in lockstep and collide; seeding each one differently is just randomness by another name |
+| **A random start from a per-thread RNG** | no shared state, and threads make uncorrelated choices |
+
+Why the `rand` dependency. My first version was a hand-rolled xorshift generator seeded from `std::hash::RandomState`. It had no dependency, but it read as magic. `rand::random_range(0..n)` says what it does.
+
+- **What it costs:** the `rand` crate, plus `rand_core`, `getrandom` and `cpufeatures`.
+- **Why it's cheap at runtime:** `ThreadRng` is per-thread, so the hot path touches no shared state.
+- **What I'm aware of:** `ThreadRng` is a cryptographically secure generator, more than tie-breaking needs. If it ever showed up in a profile, `fastrand` or a per-thread `SmallRng` would be drop-in replacements. I picked `rand` because it's the ecosystem default and familiar to reviewers.
 
 ## Part 3: Waiting for a slot
 

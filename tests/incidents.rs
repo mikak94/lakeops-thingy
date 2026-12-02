@@ -75,3 +75,39 @@ fn cap_cut_below_running_routes_to_idle_cluster() {
     assert_eq!(pool.running(GROUP, "busy"), Some(9));
     assert_eq!(pool.try_acquire(GROUP).unwrap().cluster(), "busy");
 }
+
+/// Callers together ask <= group capacity: all admitted, even when all race
+/// for same cluster at once.
+#[test]
+fn no_busy_while_group_has_free_slots() {
+    const CLUSTERS: usize = 8;
+    const ROUNDS: usize = 500;
+
+    let names: Vec<String> = (0..CLUSTERS).map(|i| format!("trino-{i}")).collect();
+    let config: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+
+    for round in 0..ROUNDS {
+        let pool = pool(&config);
+        let barrier = Barrier::new(CLUSTERS);
+        let permits: Vec<_> = thread::scope(|s| {
+            let handles: Vec<_> = (0..CLUSTERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        pool.try_acquire(GROUP)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let busy = permits.iter().filter(|p| p.is_err()).count();
+        assert_eq!(
+            busy, 0,
+            "round {round}: {busy} of {CLUSTERS} callers got Busy with free slots"
+        );
+        for name in &names {
+            assert_eq!(pool.running(GROUP, name), Some(1), "round {round}: {name}");
+        }
+    }
+}

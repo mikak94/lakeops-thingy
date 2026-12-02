@@ -97,21 +97,6 @@ impl ClusterState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Candidate {
-    name: String,
-    available: u64,
-}
-
-/// Least-loaded selection: the candidate with the most free slots wins.
-fn pick(candidates: &[Candidate]) -> Option<usize> {
-    candidates
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, c)| c.available)
-        .map(|(i, _)| i)
-}
-
 pub struct ClusterPool {
     groups: RwLock<HashMap<String, Vec<Arc<ClusterState>>>>,
     admissions: Mutex<HashMap<String, u64>>,
@@ -148,26 +133,31 @@ impl ClusterPool {
     /// [`AcquireError::Busy`] if every cluster in it is at capacity.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
         let clusters = self.clusters(group).ok_or(AcquireError::UnknownGroup)?;
-
-        let candidates: Vec<Candidate> = clusters
-            .iter()
-            .map(|c| Candidate {
-                name: c.name.clone(),
-                available: c.available(),
-            })
-            .filter(|c| c.available > 0)
-            .collect();
-
-        let chosen = pick(&candidates).ok_or(AcquireError::Busy)?;
-        let name = candidates[chosen].name.clone();
-        let state = clusters
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or(AcquireError::Busy)?;
-
-        if !state.try_increment() {
+        if clusters.is_empty() {
             return Err(AcquireError::Busy);
         }
+
+        // Random start: equal loads -> callers break tie differently, no herding.
+        let start = rand::random_range(0..clusters.len());
+
+        // Lost claim -> cluster now full, rescan with fresh counts. Each miss = one
+        // cluster seen full. Max one attempt per cluster, then Busy.
+        let state = std::iter::repeat_with(|| {
+            clusters
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(clusters.len())
+                .map(|c| (c, c.available()))
+                .filter(|&(_, free)| free > 0)
+                .max_by_key(|&(_, free)| free)
+                .map(|(c, _)| c)
+        })
+        .take(clusters.len())
+        .map_while(|candidate| candidate)
+        .find(|c| c.try_increment())
+        .ok_or(AcquireError::Busy)?;
+        let name = state.name.clone();
 
         *self
             .admissions
