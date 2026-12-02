@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,7 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    #[must_use]
     pub fn group(mut self, name: impl Into<String>, clusters: Vec<ClusterConfig>) -> Self {
         self.groups.insert(name.into(), clusters);
         self
@@ -59,9 +60,9 @@ struct ClusterState {
 }
 
 impl ClusterState {
-    fn new(config: &ClusterConfig) -> Self {
+    fn new(config: ClusterConfig) -> Self {
         Self {
-            name: config.name.clone(),
+            name: config.name,
             max_running: AtomicU64::new(config.max_running),
             running: AtomicU64::new(0),
         }
@@ -114,15 +115,20 @@ pub struct ClusterPool {
 }
 
 impl ClusterPool {
+    #[must_use]
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
-            groups: RwLock::new(build_groups(&config)),
+            groups: RwLock::new(build_groups(config)),
             admissions: Mutex::new(HashMap::new()),
         })
     }
 
     fn clusters(&self, group: &str) -> Option<Vec<Arc<ClusterState>>> {
-        self.groups.read().unwrap().get(&group.to_string()).cloned()
+        self.groups
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&group.to_string())
+            .cloned()
     }
 
     fn find(&self, group: &str, cluster: &str) -> Option<Arc<ClusterState>> {
@@ -132,6 +138,11 @@ impl ClusterPool {
     }
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
+    ///
+    /// # Errors
+    ///
+    /// [`AcquireError::UnknownGroup`] if `group` is not in the current config, and
+    /// [`AcquireError::Busy`] if every cluster in it is at capacity.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
         let clusters = self.clusters(group).ok_or(AcquireError::UnknownGroup)?;
 
@@ -158,7 +169,7 @@ impl ClusterPool {
         *self
             .admissions
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(format!("{group}/{name}"))
             .or_insert(0) += 1;
 
@@ -170,6 +181,11 @@ impl ClusterPool {
     }
 
     /// Part 3: like `try_acquire`, but wait up to `wait` for a slot to free up.
+    ///
+    /// # Errors
+    ///
+    /// [`AcquireError::UnknownGroup`] if `group` is not in the current config, and
+    /// [`AcquireError::Timeout`] if no slot freed up within `wait`.
     pub async fn acquire_timeout(
         self: &Arc<Self>,
         group: &str,
@@ -200,7 +216,7 @@ impl ClusterPool {
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
         self.admissions
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&format!("{group}/{cluster}"))
             .copied()
             .unwrap_or(0)
@@ -218,7 +234,7 @@ impl ClusterPool {
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
-        *self.groups.write().unwrap() = build_groups(&config);
+        *self.groups.write().unwrap_or_else(PoisonError::into_inner) = build_groups(config);
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -235,13 +251,16 @@ impl ClusterPool {
     }
 }
 
-fn build_groups(config: &PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
+fn build_groups(config: PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
     config
         .groups
-        .iter()
+        .into_iter()
         .map(|(group, clusters)| {
-            let states = clusters.iter().map(|c| Arc::new(ClusterState::new(c))).collect();
-            (group.clone(), states)
+            let states = clusters
+                .into_iter()
+                .map(|c| Arc::new(ClusterState::new(c)))
+                .collect();
+            (group, states)
         })
         .collect()
 }
@@ -254,6 +273,7 @@ pub struct Permit {
 }
 
 impl Permit {
+    #[must_use]
     pub fn cluster(&self) -> &str {
         &self.cluster
     }

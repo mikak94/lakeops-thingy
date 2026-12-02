@@ -7,13 +7,15 @@ use std::sync::Arc;
 use admission::{AcquireError, ClusterConfig, ClusterPool, PoolConfig};
 
 fn pool(clusters: &[(&str, u64)]) -> Arc<ClusterPool> {
-    ClusterPool::new(PoolConfig::default().group(
-        "g",
-        clusters
-            .iter()
-            .map(|(name, max)| ClusterConfig::new(*name, *max))
-            .collect(),
-    ))
+    ClusterPool::new(
+        PoolConfig::default().group(
+            "g",
+            clusters
+                .iter()
+                .map(|(name, max)| ClusterConfig::new(*name, *max))
+                .collect(),
+        ),
+    )
 }
 
 #[test]
@@ -26,7 +28,10 @@ fn permit_can_cross_threads() {
 #[test]
 fn unknown_group() {
     let pool = pool(&[("a", 1)]);
-    assert_eq!(pool.try_acquire("nope").err(), Some(AcquireError::UnknownGroup));
+    assert_eq!(
+        pool.try_acquire("nope").err(),
+        Some(AcquireError::UnknownGroup)
+    );
 }
 
 #[test]
@@ -37,7 +42,7 @@ fn admits_up_to_capacity_then_busy() {
     assert_eq!(pool.running("g", "a"), Some(2));
     assert_eq!(pool.running("g", "b"), Some(1));
 
-    permits.into_iter().for_each(|p| p.release());
+    permits.into_iter().for_each(admission::Permit::release);
     assert_eq!(pool.running("g", "a"), Some(0));
     assert_eq!(pool.admissions("g", "a"), 2);
     assert_eq!(pool.admissions("g", "b"), 1);
