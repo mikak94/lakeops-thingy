@@ -157,19 +157,15 @@ impl ClusterPool {
         .map_while(|candidate| candidate)
         .find(|c| c.try_increment())
         .ok_or(AcquireError::Busy)?;
-        let name = state.name.clone();
-
         *self
             .admissions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(format!("{group}/{name}"))
+            .entry(format!("{group}/{}", state.name))
             .or_insert(0) += 1;
 
         Ok(Permit {
-            pool: Arc::clone(self),
-            group: group.to_string(),
-            cluster: name,
+            cluster: Arc::clone(state),
         })
     }
 
@@ -186,12 +182,6 @@ impl ClusterPool {
     ) -> Result<Permit, AcquireError> {
         let _ = (group, wait);
         todo!("Part 3")
-    }
-
-    fn release(&self, group: &str, cluster: &str) {
-        if let Some(state) = self.find(group, cluster) {
-            state.decrement();
-        }
     }
 
     /// Current running count for a cluster, or `None` if it is not in the current config.
@@ -259,20 +249,26 @@ fn build_groups(config: PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
 }
 
 /// Proof of admission. The holder may run one query on `cluster()`.
+///
+/// Slot back on drop: no leak on early return, panic or cancelled future. Holds
+/// cluster state directly: release = no lock, no lookup, same cluster that admitted.
 pub struct Permit {
-    pool: Arc<ClusterPool>,
-    group: String,
-    cluster: String,
+    cluster: Arc<ClusterState>,
 }
 
 impl Permit {
     #[must_use]
     pub fn cluster(&self) -> &str {
-        &self.cluster
+        &self.cluster.name
     }
 
-    /// Give the slot back once the query has finished.
-    pub fn release(self) {
-        self.pool.release(&self.group, &self.cluster);
+    /// Give the slot back once the query has finished. Same as drop: `self` moved
+    /// in, dropped on return.
+    pub fn release(self) {}
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.cluster.decrement();
     }
 }

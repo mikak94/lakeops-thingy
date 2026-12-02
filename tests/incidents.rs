@@ -1,6 +1,8 @@
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::Duration;
 
 use admission::{AcquireError, ClusterConfig, ClusterPool, Permit, PoolConfig};
 
@@ -110,4 +112,63 @@ fn no_busy_while_group_has_free_slots() {
             assert_eq!(pool.running(GROUP, name), Some(1), "round {round}: {name}");
         }
     }
+}
+
+/// Permit out of scope, no `release`: slot still back.
+#[test]
+fn dropped_permit_returns_slot() {
+    let pool = pool(&[("trino-1", 1)]);
+    let permit = pool.try_acquire(GROUP).unwrap();
+    drop(permit);
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+    assert!(pool.try_acquire(GROUP).is_ok());
+}
+
+/// Query bails with `?` holding permit: slot back.
+#[test]
+fn permit_released_on_early_return() {
+    fn run_query(pool: &Arc<ClusterPool>) -> Result<(), String> {
+        let _permit = pool.try_acquire(GROUP).map_err(|e| format!("{e:?}"))?;
+        "not a number".parse::<u64>().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    let pool = pool(&[("trino-1", 1)]);
+    assert!(run_query(&pool).is_err());
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+}
+
+/// Query panics holding permit: slot back on unwind.
+#[test]
+fn permit_released_on_panic() {
+    let pool = pool(&[("trino-1", 1)]);
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        let _permit = pool.try_acquire(GROUP).unwrap();
+        panic!("query handler crashed");
+    }));
+    assert!(result.is_err());
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+}
+
+/// Client times out, request future dropped mid-query: slot back.
+#[tokio::test(start_paused = true)]
+async fn permit_released_when_request_future_is_dropped() {
+    let pool = pool(&[("trino-1", 1)]);
+    let request = async {
+        let _permit = pool.try_acquire(GROUP).unwrap();
+        std::future::pending::<()>().await;
+    };
+    let timed_out = tokio::time::timeout(Duration::from_secs(30), request).await;
+    assert!(timed_out.is_err());
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+}
+
+/// Explicit `release` gives back one slot, not one + another on drop.
+#[test]
+fn explicit_release_returns_slot_once() {
+    let pool = pool(&[("trino-1", 2)]);
+    let first = pool.try_acquire(GROUP).unwrap();
+    let _second = pool.try_acquire(GROUP).unwrap();
+    first.release();
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(1));
 }

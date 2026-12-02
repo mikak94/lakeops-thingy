@@ -9,7 +9,7 @@ Before touching any logic, I switched the crate to edition 2024, ran `cargo fmt`
 | INC-1 | `try_increment` checks the cap and increments `running` as separate steps, so concurrent admissions overwrite each other | `concurrent_admission_respects_cap_and_returns_to_zero` | Claim the slot with one compare-and-swap |
 | INC-2 | `available()` computes `max_running - running`, which underflows once the cap is cut below the running count | `cap_cut_below_running_routes_to_idle_cluster` | Saturate at 0 free slots |
 | INC-3 | `try_acquire` claims a slot on one cluster and gives up if it loses the race; ties always go to the same cluster, so concurrent callers herd onto it | `no_busy_while_group_has_free_slots` | Random start for tie-breaks, rescan after a lost claim |
-| INC-4 | | | |
+| INC-4 | `Permit` has no `Drop`; only an explicit `release()` gives the slot back, so cancellation, `?` and panics leak it | `permit_released_when_request_future_is_dropped`, plus early-return, panic and plain-drop variants | Release in `Drop`; the permit holds the cluster's state |
 
 All tests are in `tests/incidents.rs`. I wrote each one first and watched it fail on the code as it was, then made the fix.
 
@@ -56,6 +56,31 @@ The missing fallback also made INC-2 worse in production: one bad pick was enoug
 I also dropped the copy into a `Candidate` and the lookup back by name; the scan works on the cluster states directly.
 
 **Test.** `no_busy_while_group_has_free_slots` runs 500 rounds. Each round builds a fresh group of 8 clusters with a cap of 1 each, and releases 8 threads together through a barrier, each calling `try_acquire` once. All 8 must be admitted. The old code failed in round 0 or 1 on every run I tried, with 1 to 4 of the 8 callers getting Busy.
+
+### INC-4: Slots never recovered
+
+**Root cause.** The only way to give a slot back was to call `Permit::release()` explicitly. Three common paths skip that call and leak the slot:
+
+- **Early return:** a handler that bails out with `?`.
+- **Panic:** a handler that panics.
+- **Cancellation:** a request future that gets dropped. That's the Trino outage: clients timed out, the gateway dropped their futures, and the slots leaked. Capacity stayed reduced until a restart.
+
+**Fix.**
+
+- **`Drop` gives the slot back.** I added `impl Drop for Permit`, and `release(self)` now just consumes the permit.
+- **The permit holds the cluster's state.** It keeps an `Arc<ClusterState>` instead of the pool plus group and cluster name strings. Releasing takes no lock and no lookup by name, so `Drop` can't panic on a lock. That matters, because a panic inside `Drop` while already unwinding aborts the process.
+- **It releases into the cluster that admitted it.** The old `release` looked the cluster up by name again. After a reload that found the new state, which starts at 0, and decremented it: I checked, and a permit taken before a reload and released after it left `running` at `u64::MAX`.
+
+**Tests.** Four tests cover the ways a permit can leave scope without `release()`:
+
+| Test | Scenario |
+|---|---|
+| `dropped_permit_returns_slot` | plain `drop` |
+| `permit_released_on_early_return` | a handler returns early with `?` |
+| `permit_released_on_panic` | a handler panics, caught with `catch_unwind` |
+| `permit_released_when_request_future_is_dropped` | a client disconnects: `tokio::time::timeout` drops a request future stuck mid-query |
+
+All four failed on the old code. A fifth, `explicit_release_returns_slot_once`, checks that `release()` followed by the drop doesn't give the slot back twice. It passed before too; it's there to guard the new `Drop`.
 
 ## Part 2: Performance
 
