@@ -10,11 +10,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
@@ -54,7 +57,60 @@ pub enum AcquireError {
     Timeout,
 }
 
+/// Callers waiting in `acquire_timeout` for a slot in one group.
+///
+/// Release must never miss a waiter, but hot path shouldn't touch `Notify`
+/// (write to memory shared by whole group) when nobody waits. So:
+/// - release: free slot, `SeqCst` fence, read `queued`
+/// - waiter: bump `queued`, `SeqCst` fence, look for free slot
+///
+/// Fences -> at least one side sees the other's write: waiter finds slot, or
+/// release sees waiter and notifies.
+#[derive(Debug, Default)]
+struct Waiters {
+    notify: Notify,
+    queued: AtomicU64,
+}
+
+impl Waiters {
+    fn queued(&self) -> u64 {
+        self.queued.load(Ordering::Relaxed)
+    }
+
+    /// Count caller as queued until guard dropped.
+    fn enqueue(&self) -> Queued<'_> {
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        Queued(self)
+    }
+
+    /// Slot given back: wake one waiter, if any.
+    fn slot_freed(&self) {
+        fence(Ordering::SeqCst);
+        if self.queued() > 0 {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Capacity may have grown (cap raised, clusters added) or group gone: wake
+    /// all, each re-checks.
+    fn capacity_changed(&self) {
+        self.notify.notify_waiters();
+    }
+}
+
+/// Keeps caller counted in `Waiters::queued`, also when its future is dropped.
+struct Queued<'a>(&'a Waiters);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.queued.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Own cache line(s): clusters' hot counters don't share lines.
 #[derive(Debug)]
+#[repr(align(128))]
 struct ClusterState {
     name: String,
     max_running: AtomicU64,
@@ -62,15 +118,18 @@ struct ClusterState {
     /// Total admitted. Next to `running`, which admitting thread just wrote -> no
     /// extra cache miss.
     admissions: AtomicU64,
+    /// Group's waiters, woken when a slot here is freed.
+    waiters: Arc<Waiters>,
 }
 
 impl ClusterState {
-    fn new(config: ClusterConfig) -> Self {
+    fn new(config: ClusterConfig, waiters: Arc<Waiters>) -> Self {
         Self {
             name: config.name,
             max_running: AtomicU64::new(config.max_running),
             running: AtomicU64::new(0),
             admissions: AtomicU64::new(0),
+            waiters,
         }
     }
 
@@ -115,8 +174,14 @@ impl ClusterState {
     }
 }
 
-/// Each group's clusters, in config order.
-type Groups = HashMap<String, Vec<Arc<ClusterState>>>;
+#[derive(Debug)]
+struct Group {
+    /// In config order.
+    clusters: Vec<Arc<ClusterState>>,
+    waiters: Arc<Waiters>,
+}
+
+type Groups = HashMap<String, Group>;
 
 pub struct ClusterPool {
     /// Current group map. Readers load it without writing shared memory; `reload`
@@ -142,6 +207,7 @@ impl ClusterPool {
     fn find(&self, group: &str, cluster: &str) -> Option<Arc<ClusterState>> {
         self.read_groups()
             .get(group)?
+            .clusters
             .iter()
             .find(|c| c.name == cluster)
             .cloned()
@@ -157,7 +223,10 @@ impl ClusterPool {
         // Scan loaded map in place. Copying cluster list = alloc + refcount bump per
         // cluster.
         let groups = self.read_groups();
-        let clusters = groups.get(group).ok_or(AcquireError::UnknownGroup)?;
+        let clusters = &groups
+            .get(group)
+            .ok_or(AcquireError::UnknownGroup)?
+            .clusters;
         if clusters.is_empty() {
             return Err(AcquireError::Busy);
         }
@@ -190,19 +259,52 @@ impl ClusterPool {
         })
     }
 
-    /// Part 3: like `try_acquire`, but wait up to `wait` for a slot to free up.
+    /// Like `try_acquire`, but when every cluster in `group` is full, wait up to
+    /// `wait` for a slot to free up.
+    ///
+    /// Woken as soon as a slot in the group is released, its cap is raised, or the
+    /// config is reloaded. Not strict FIFO: `try_acquire` can grab a freed slot
+    /// before the woken waiter, which then waits again. Dropping the future leaves
+    /// the queue.
     ///
     /// # Errors
     ///
-    /// [`AcquireError::UnknownGroup`] if `group` is not in the current config, and
-    /// [`AcquireError::Timeout`] if no slot freed up within `wait`.
+    /// [`AcquireError::UnknownGroup`] if `group` is not in the current config (or is
+    /// removed from it by a reload while waiting), and [`AcquireError::Timeout`] if
+    /// no slot freed up within `wait`.
+    ///
+    /// # Panics
+    ///
+    /// If called outside a Tokio runtime with the time driver enabled.
     pub async fn acquire_timeout(
         self: &Arc<Self>,
         group: &str,
         wait: Duration,
     ) -> Result<Permit, AcquireError> {
-        let _ = (group, wait);
-        todo!("Part 3")
+        let deadline = Instant::now() + wait;
+        match self.try_acquire(group) {
+            Err(AcquireError::Busy) => {}
+            done => return done,
+        }
+
+        let waiters = match self.read_groups().get(group) {
+            Some(g) => Arc::clone(&g.waiters),
+            None => return Err(AcquireError::UnknownGroup),
+        };
+        let _queued = waiters.enqueue();
+        loop {
+            // Register for wake-up before checking: slot freed between check and
+            // `await` still wakes us.
+            let mut notified = pin!(waiters.notify.notified());
+            notified.as_mut().enable();
+            match self.try_acquire(group) {
+                Err(AcquireError::Busy) => {}
+                done => return done,
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(AcquireError::Timeout);
+            }
+        }
     }
 
     /// Current running count for a cluster, or `None` if it is not in the current config.
@@ -212,8 +314,9 @@ impl ClusterPool {
 
     /// Number of callers currently waiting inside `acquire_timeout` for `group`.
     pub fn queued(&self, group: &str) -> u64 {
-        let _ = group;
-        todo!("Part 3")
+        self.read_groups()
+            .get(group)
+            .map_or(0, |g| g.waiters.queued())
     }
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
@@ -228,6 +331,7 @@ impl ClusterPool {
     pub fn set_max_running(&self, group: &str, cluster: &str, max_running: u64) {
         if let Some(state) = self.find(group, cluster) {
             state.set_max_running(max_running);
+            state.waiters.capacity_changed();
         }
     }
 
@@ -241,13 +345,21 @@ impl ClusterPool {
     /// if admitted just before reload; its permit releases into that cluster.
     /// Reloads serialized: two concurrent ones can't both start from same old map
     /// and drop each other's new clusters.
+    ///
+    /// Wakes every waiter after: kept groups may have gained capacity, waiters on
+    /// removed group get `UnknownGroup` instead of waiting it out.
     pub fn reload(&self, config: PoolConfig) {
-        let _reloading = self
-            .reloading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let new = build_groups(config, &self.groups.load());
-        self.groups.store(Arc::new(new));
+        let old = {
+            let _reloading = self
+                .reloading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let new = build_groups(config, &self.groups.load());
+            self.groups.swap(Arc::new(new))
+        };
+        for group in old.values() {
+            group.waiters.capacity_changed();
+        }
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -264,27 +376,29 @@ impl ClusterPool {
     }
 }
 
-/// Group map for `config`. Cluster already in `current` (same group, name) keeps
-/// its state -> running count carries over, takes new `max_running`. Others start
-/// empty. Clusters gone from `config` dropped; in-flight permits keep their state
+/// Group map for `config`. Group already in `current` keeps its waiters. Cluster
+/// already in `current` (same group, name) keeps its state -> running count
+/// carries over, takes new `max_running`. Others start empty. Clusters gone from `config` dropped; in-flight permits keep their state
 /// alive and release into it.
 fn build_groups(config: PoolConfig, current: &Groups) -> Groups {
     config
         .groups
         .into_iter()
-        .map(|(group, clusters)| {
-            let existing = current.get(&group).map_or(&[][..], Vec::as_slice);
-            let states = clusters
+        .map(|(name, clusters)| {
+            let existing = current.get(&name);
+            let waiters = existing.map_or_else(Arc::default, |g| Arc::clone(&g.waiters));
+            let existing = existing.map_or(&[][..], |g| g.clusters.as_slice());
+            let clusters = clusters
                 .into_iter()
                 .map(|cluster| {
                     let Some(state) = existing.iter().find(|s| s.name == cluster.name) else {
-                        return Arc::new(ClusterState::new(cluster));
+                        return Arc::new(ClusterState::new(cluster, Arc::clone(&waiters)));
                     };
                     state.set_max_running(cluster.max_running);
                     Arc::clone(state)
                 })
                 .collect();
-            (group, states)
+            (name, Group { clusters, waiters })
         })
         .collect()
 }
@@ -311,5 +425,6 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         self.cluster.decrement();
+        self.cluster.waiters.slot_freed();
     }
 }

@@ -88,13 +88,13 @@ Machine (CPU and core count): Apple M3 Pro, 12 cores (6 performance, 6 efficienc
 
 | Bench | Before | After |
 |-------|--------|-------|
-| acquire_release/1  | 490 ns | 32.5 ns |
-| acquire_release/4  | 1.01 µs | 98 ns |
-| acquire_release/16 | 6.17 µs | 0.83 µs |
+| acquire_release/1  | 490 ns | 30.6 ns |
+| acquire_release/4  | 1.01 µs | 145 ns |
+| acquire_release/16 | 6.17 µs | 0.72 µs |
 
-I ran `cargo bench` on the starter code, with default settings, before changing anything. That is the "Before" column; I put the full output in the appendix at the end. "After" is the same bench, default settings, once both changes below are in.
+I ran `cargo bench` on the starter code, with default settings, before changing anything. That is the "Before" column; I put the full output in the appendix at the end. "After" is the same bench, default settings, on the current code.
 
-At 16 threads that's 7.4× the starter's throughput (target: 3×); over three runs it measured 0.62–0.85 µs, so 7.2–10×.
+At 16 threads that's 8.6× the starter's throughput (target: 3×).
 
 **The baseline's multi-thread numbers measure a wedged pool.** After the correctness fixes, the bench looked about 2× *slower* at 4 and 16 threads than the baseline. Benchmarking after each fix put the whole jump on the compare-and-swap in `try_increment`. So I counted results for the bench's own workload, run against the starter code:
 
@@ -215,6 +215,50 @@ Why the `rand` dependency. My first version was a hand-rolled xorshift generator
 - **What I'm aware of:** `ThreadRng` is a cryptographically secure generator, more than tie-breaking needs. If it ever showed up in a profile, `fastrand` or a per-thread `SmallRng` would be drop-in replacements. I picked `rand` because it's the ecosystem default and familiar to reviewers.
 
 ## Part 3: Waiting for a slot
+
+**Waiters.** Each group has a `Waiters` struct: a `tokio::sync::Notify` plus a `queued` counter. Every `ClusterState` holds an `Arc` to its group's `Waiters`, so `Permit::drop` can wake a waiter without any lookup. A reload keeps a surviving group's `Waiters`, so callers already waiting stay attached.
+
+**`acquire_timeout`:**
+
+1. It tries `try_acquire` first, so a free slot or an unknown group returns at once.
+2. Otherwise it counts itself as queued. A guard holds that count, so a dropped future leaves the queue.
+3. Then it loops: register for a wake-up with `Notified::enable()`, re-check for a slot, and wait with `timeout_at` until a fixed deadline.
+
+Registering before re-checking means a slot freed between the check and the `await` still wakes the caller.
+
+**What wakes waiters:**
+
+- **A release** wakes one waiter with `notify_one`, so a single freed slot doesn't wake the whole queue.
+- **`set_max_running` and `reload`** wake every waiter with `notify_waiters`, because capacity may have grown.
+- **A group removed by a reload:** its waiters wake and get `UnknownGroup` instead of waiting out their timeout.
+
+**No `Notify` on the hot path when nobody waits.** A release only touches `Notify` when `queued > 0`. Calling it every time would be a write to memory shared by the whole group on every release.
+
+The race to close is a release that misses a waiter who is just arriving. I closed it with a `SeqCst` fence on each side:
+
+- the release decrements `running`, issues the fence, then reads `queued`
+- the waiter increments `queued`, issues the fence, then reads `running`
+
+The fences guarantee that at least one side sees the other's write: either the waiter finds the freed slot, or the release sees the waiter and notifies.
+
+**Not strictly first-come, first-served.** A plain `try_acquire` can take a freed slot before the woken waiter does. The waiter then goes back to waiting, with its deadline unchanged. Strict ordering would force every `try_acquire` to check the queue first.
+
+**Tests.** `tests/waiting.rs` came with the exercise, and it checks each requirement:
+
+| Test | Checks |
+|---|---|
+| `free_slot_is_returned_immediately` | a free slot is returned without waiting |
+| `unknown_group_fails_without_waiting` | an unknown group fails at once |
+| `waiter_gets_the_slot_when_it_is_released` | a waiter is woken promptly (under 100 ms) when a slot is released, and leaves the queue |
+| `waiter_times_out` | the call returns `Timeout` after its wait, not much later |
+| `cancelled_waiter_leaves_the_queue` | aborting a waiting task drops it from `queued` |
+| `no_lost_wakeups_under_load` | 200 callers share 2 slots on 8 worker threads; a lost wakeup would show up as a `Timeout` |
+
+A lost wakeup would be a rare race, so I ran `tests/waiting.rs` 50 times in release and the whole suite 20 times in debug. None failed.
+
+**What it cost on the bench.** The bench never waits, yet it got slower: 92 → 212 ns at 4 threads. It wasn't the fence or the wake-up check; removing either (just to measure) changed nothing. It was layout: the extra `waiters` pointer grew `ClusterState`, so the clusters' hot counters started sharing cache lines. I aligned `ClusterState` to 128 bytes, which brought it to 145 ns at 4 threads and 0.72 µs at 16. 128 is the M3's cache line, and also the pair of 64-byte lines x86's prefetcher pulls together, so it should carry over; I only measured on the M3.
+
+**Known gap.** If a reload removes a group and adds it back while callers are waiting, those waiters stay attached to the old group's `Waiters`. They only get `UnknownGroup` if they happen to re-check while the group is gone; otherwise they time out instead of being woken by the new group's releases.
 
 ## Part 4: Global admission across 6 pods
 
