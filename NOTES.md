@@ -88,15 +88,105 @@ Machine (CPU and core count): Apple M3 Pro, 12 cores (6 performance, 6 efficienc
 
 | Bench | Before | After |
 |-------|--------|-------|
-| acquire_release/1  | 490 ns | |
-| acquire_release/4  | 1.01 µs | |
-| acquire_release/16 | 6.17 µs | |
+| acquire_release/1  | 490 ns | 32.5 ns |
+| acquire_release/4  | 1.01 µs | 98 ns |
+| acquire_release/16 | 6.17 µs | 0.83 µs |
 
-I ran `cargo bench` on the starter code, with default settings, before changing anything. That is the "Before" column; I put the full output in the appendix at the end.
+I ran `cargo bench` on the starter code, with default settings, before changing anything. That is the "Before" column; I put the full output in the appendix at the end. "After" is the same bench, default settings, once both changes below are in.
+
+At 16 threads that's 7.4× the starter's throughput (target: 3×); over three runs it measured 0.62–0.85 µs, so 7.2–10×.
+
+**The baseline's multi-thread numbers measure a wedged pool.** After the correctness fixes, the bench looked about 2× *slower* at 4 and 16 threads than the baseline. Benchmarking after each fix put the whole jump on the compare-and-swap in `try_increment`. So I counted results for the bench's own workload, run against the starter code:
+
+| threads | admitted | Busy | `running` afterwards |
+|---|---|---|---|
+| 1 | 100% | 0% | all 0 |
+| 4 | 0.1% | 99.9% | one cluster at `u64::MAX` |
+| 16 | 0.0% | 100% | three clusters at about `u64::MAX` |
+
+The race wraps a counter within the first few thousand calls. From then on every call returns Busy after a few reads, and skips the mutex, the `format!`, the permit and the release. Only the single-thread number was a real baseline; the multi-thread ones measured a broken fast path.
 
 Changes, and why each one helps (or didn't):
 
--
+### Per-cluster atomic admission counter, no allocations in `try_acquire`
+
+**What was slow.** Every admission locked one global `Mutex<HashMap>` and built a `format!("{group}/{name}")` key for it. On top of that, every `try_acquire` call allocated `group.to_string()`, cloned the group's `Vec` of clusters, and incremented and then decremented 8 `Arc` reference counts, one per cluster.
+
+**Change.**
+
+- I moved `admissions` into an `AtomicU64` on each `ClusterState`. It sits next to `running`, which the admitting thread has just written, so incrementing it costs no extra cache miss.
+- `try_acquire` now scans the cluster list in place under the read lock, so nothing is copied.
+- **Behavior change:** the admissions count carries over reloads that keep the cluster. A removed cluster now reports 0, and one added back starts again from 0. Prometheus treats that as an ordinary counter reset.
+
+**Test.** `admissions_are_exact_under_concurrency_and_survive_reload`: 8 threads make 80,000 admissions. The total must be exact, unchanged by a reload, and the next admission must count. It passed on the old code too; I added it to catch the refactor changing behavior.
+
+**Results.** The "before" and "after" rows used shorter criterion settings: 1 s warm-up and 4 s measurement.
+
+| | 1 thread | 4 threads | 16 threads |
+|---|---|---|---|
+| starter (multi-thread numbers measure a wedged pool) | 490 ns | 1.01 µs | 6.2 µs |
+| before this change, all correctness fixes in | 231 ns | 1.91 µs | 14.8 µs |
+| after this change | **32.5 ns** | **0.84 µs** | **6.9 µs** |
+
+- **Single thread:** 15× faster than the starter.
+- **Multi-thread:** about where the starter's numbers were, but now every call does a real admission and release instead of failing after a few reads. Against the fixed code it's 2.3× at 4 threads and 2.1× at 16.
+- **16 threads** run on 12 cores, so that column is noisy.
+
+**What is still slow.** Every call writes to three pieces of memory that other cores also use, and those writes are what cost time under contention:
+
+- the `RwLock` reader count, shared by the whole pool
+- the cluster's `running` counter
+- the permit's `Arc` reference count
+
+**Retries are not the cost.** I instrumented the bench workload: 0 rescans in 21M acquires. At 16 threads, 6% of acquires needed one compare-and-swap retry; the mean was 1.07 attempts.
+
+**What didn't help.** Cache-line alignment: I gave each `ClusterState` its own 128-byte cache line. No difference beyond noise, so I didn't keep it.
+
+### Lock-free group map with `arc-swap`
+
+**What was slow.** Multi-thread was still no faster than the starter: 0.84 µs at 4 threads and 6.8 µs at 16. Every `try_acquire` took and released the `RwLock` read lock. Taking a read lock is a write, because it increments and later decrements a reader count. All threads share that count, so its cache line bounced between cores twice per call.
+
+**Change.**
+
+- **The group map is an `ArcSwap<Groups>`.** `load()` records the map's pointer in a slot owned by the calling thread, so a read writes nothing other threads read.
+- **`reload`** builds the new map from the current one and swaps it in. A `Mutex` serializes reloads, so as before, two concurrent reloads can't lose each other's clusters.
+- **Admissions are never blocked by a reload.** They keep using the old map until the swap.
+- **Behavior change.** An admission that loaded the old map just before the swap can still take a slot on a cluster the reload removed, as if it had been admitted just before the reload. Its permit releases into that cluster's state as usual. Kept clusters are the same `ClusterState` in both maps, so their caps still hold. I ran `reload_under_load_respects_cap` 30 times in release; it passed every time.
+
+**A single-thread regression, and the scan rewrite that fixed it.** Just swapping the lock made one thread more than twice as slow, 34 → 77 ns. The load itself wasn't the cause:
+
+- In a microbenchmark, `ArcSwap::load` took 2.7 ns, against 5.5 ns for an uncontended `RwLock` read.
+- Calls that only look up the map, such as `running()`, cost the same before and after.
+
+Profiling pointed at the cluster scan.
+
+- **What went wrong.** After the change, the compiler stopped inlining the `max_by_key` chain into `try_acquire` and compiled it as a separate function. `max_by_key` carries its running best as a three-word tuple, and out of line that tuple lives on the stack. Each of the 8 iterations stores it and loads it straight back, so every iteration waits on a memory round trip from the one before.
+- **The fix.** I rewrote the scan as a `fold` whose running best is `(free slots, cluster)`. That fits in registers, and one thread is back to 32.5 ns.
+- **Also changed.** `split_at` plus `chain` replaces `cycle().skip().take()` for the wrap-around.
+- **Tie-breaks.** On a tie, the first cluster scanned now wins instead of the last. From a random start, the two are equivalent.
+
+What didn't help: moving the scan into its own function (still 57 ns), and `split_at` alone (77 → 58 ns).
+
+**Why the `arc-swap` dependency.**
+
+- **The standard library has no cheaper read.** It has no way to read shared, replaceable data without writing to shared memory: `RwLock` and `Mutex` both write on every read.
+- **Hand-rolled read-copy-update is the risky alternative.** It needs hazard pointers or epochs to know when the old map can be freed, which is subtle `unsafe` code.
+- **`arc-swap` is the standard crate for this pattern.** Its only dependency is the `rustversion` proc macro, which runs at build time, and my code has no `unsafe`.
+- **One std-only option I didn't measure:** shard the `RwLock` by thread, with `reload` locking every shard. It's more code, and every call would still write to one shard's cache line.
+
+**Results.** Default `cargo bench` settings, same machine:
+
+| | 1 thread | 4 threads | 16 threads |
+|---|---|---|---|
+| starter (multi-thread numbers measure a wedged pool) | 490 ns | 1.01 µs | 6.17 µs |
+| `RwLock` | 34.0 ns | 0.84 µs | 6.8 µs |
+| `ArcSwap`, old scan | 77 ns | 131 ns | 0.75 µs |
+| `ArcSwap`, `fold` scan | **32.5 ns** | **98 ns** | **0.83 µs** |
+
+- **4 threads:** 8.5× faster than with the `RwLock`.
+- **16 threads:** 8.2× faster than with the `RwLock`, and 7.4× the starter. Against the starter with only the correctness fixes (14.8 µs), it's about 18×.
+
+**What is left on the hot path.** Two writes to the chosen cluster's cache line: the `running` compare-and-swap, which enforces the cap, and the permit's `Arc` reference count. They're in the same allocation, a few dozen bytes apart, so they usually share a line and the reference count adds no extra cache miss. Spread over 8 clusters, they're what remains of the contention.
 
 Selection policy, and why:
 
@@ -105,7 +195,7 @@ Selection policy, and why:
 - **Most free slots, not lowest utilization.** That was already the documented contract ("the candidate with the most free slots wins"), and it sends work where the most absolute headroom is. A cluster with 30 of 100 slots free can absorb more than one with 5 of 10 free, even though the second is less utilized. I didn't want to change routing behavior as part of a bug fix.
 - **A full scan rather than power-of-two-choices.** Power-of-two-choices samples two random clusters and takes the less loaded one; it's O(1) and also avoids herding. With groups of about 8 clusters, a full scan is 8 reads of memory other cores rarely write, and it finds the actual least-loaded cluster. I'd switch if groups grew to dozens of clusters.
 - **Not round-robin.** It ignores load and caps, so it overloads small clusters and underuses big ones.
-- **Rescan after a lost race, bounded by the cluster count.** A failed claim means someone else took that cluster's last slot, so the next scan sees it full and skips it. Stopping after one attempt per cluster means Busy only comes back when every cluster was seen full.
+- **Rescan after a lost race, bounded by the cluster count.** A failed claim means someone else took that cluster's last slot, so the next scan sees it full and skips it. Stopping after one attempt per cluster means Busy only comes back when every cluster was seen full. Under normal load it never triggers: I counted 0 rescans in 21M bench acquires. It matters near the cap, where `no_busy_while_group_has_free_slots` shows the single-attempt version failing.
 
 Why random tie-breaking. Ties are the common case: idle clusters, equal caps, and in the bench every cluster sits at 0. How a tie is broken decides whether concurrent callers spread out or pile onto one cluster.
 
@@ -116,10 +206,12 @@ Why random tie-breaking. Ties are the common case: idle clusters, equal caps, an
 | Round-robin through a per-thread counter | no shared state, but threads that start together move in lockstep and collide; seeding each one differently is just randomness by another name |
 | **A random start from a per-thread RNG** | no shared state, and threads make uncorrelated choices |
 
+With random starts, only 6% of acquires at 16 threads needed a compare-and-swap retry.
+
 Why the `rand` dependency. My first version was a hand-rolled xorshift generator seeded from `std::hash::RandomState`. It had no dependency, but it read as magic. `rand::random_range(0..n)` says what it does.
 
-- **What it costs:** the `rand` crate, plus `rand_core`, `getrandom` and `cpufeatures`.
-- **Why it's cheap at runtime:** `ThreadRng` is per-thread, so the hot path touches no shared state.
+- **What it costs:** the `rand` crate, plus `rand_core`, `chacha20`, `getrandom`, `cfg-if` and `libc`.
+- **Why it's cheap at runtime:** `ThreadRng` is per-thread, so the hot path touches no shared state. A complete admission, RNG included, takes about 30 ns on one thread.
 - **What I'm aware of:** `ThreadRng` is a cryptographically secure generator, more than tie-breaking needs. If it ever showed up in a profile, `fastrand` or a per-thread `SmallRng` would be drop-in replacements. I picked `rand` because it's the ecosystem default and familiar to reviewers.
 
 ## Part 3: Waiting for a slot
@@ -157,6 +249,8 @@ Why the `rand` dependency. My first version was a hand-rolled xorshift generator
 -
 
 ## Appendix: my baseline `cargo bench` output
+
+The 4- and 16-thread numbers measure a pool that wedged early in the run; see Part 2.
 
 ```
 acquire_release/1       time:   [485.86 ns 489.55 ns 493.17 ns]

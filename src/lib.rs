@@ -11,8 +11,10 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+use arc_swap::{ArcSwap, Guard};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
@@ -57,6 +59,9 @@ struct ClusterState {
     name: String,
     max_running: AtomicU64,
     running: AtomicU64,
+    /// Total admitted. Next to `running`, which admitting thread just wrote -> no
+    /// extra cache miss.
+    admissions: AtomicU64,
 }
 
 impl ClusterState {
@@ -65,6 +70,7 @@ impl ClusterState {
             name: config.name,
             max_running: AtomicU64::new(config.max_running),
             running: AtomicU64::new(0),
+            admissions: AtomicU64::new(0),
         }
     }
 
@@ -96,6 +102,14 @@ impl ClusterState {
             .is_ok()
     }
 
+    fn admissions(&self) -> u64 {
+        self.admissions.load(Ordering::Relaxed)
+    }
+
+    fn record_admission(&self) {
+        self.admissions.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn decrement(&self) {
         self.running.fetch_sub(1, Ordering::Relaxed);
     }
@@ -105,31 +119,32 @@ impl ClusterState {
 type Groups = HashMap<String, Vec<Arc<ClusterState>>>;
 
 pub struct ClusterPool {
-    groups: RwLock<Groups>,
-    admissions: Mutex<HashMap<String, u64>>,
+    /// Current group map. Readers load it without writing shared memory; `reload`
+    /// swaps in a new one.
+    groups: ArcSwap<Groups>,
+    /// Held by `reload` while it builds next map from current one.
+    reloading: Mutex<()>,
 }
 
 impl ClusterPool {
     #[must_use]
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
-            groups: RwLock::new(build_groups(config, &Groups::new())),
-            admissions: Mutex::new(HashMap::new()),
+            groups: ArcSwap::from_pointee(build_groups(config, &Groups::new())),
+            reloading: Mutex::new(()),
         })
     }
 
-    fn clusters(&self, group: &str) -> Option<Vec<Arc<ClusterState>>> {
-        self.groups
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&group.to_string())
-            .cloned()
+    fn read_groups(&self) -> Guard<Arc<Groups>> {
+        self.groups.load()
     }
 
     fn find(&self, group: &str, cluster: &str) -> Option<Arc<ClusterState>> {
-        self.clusters(group)?
-            .into_iter()
+        self.read_groups()
+            .get(group)?
+            .iter()
             .find(|c| c.name == cluster)
+            .cloned()
     }
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
@@ -139,38 +154,37 @@ impl ClusterPool {
     /// [`AcquireError::UnknownGroup`] if `group` is not in the current config, and
     /// [`AcquireError::Busy`] if every cluster in it is at capacity.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
-        let clusters = self.clusters(group).ok_or(AcquireError::UnknownGroup)?;
+        // Scan loaded map in place. Copying cluster list = alloc + refcount bump per
+        // cluster.
+        let groups = self.read_groups();
+        let clusters = groups.get(group).ok_or(AcquireError::UnknownGroup)?;
         if clusters.is_empty() {
             return Err(AcquireError::Busy);
         }
 
-        // Random start: equal loads -> callers break tie differently, no herding.
-        let start = rand::random_range(0..clusters.len());
+        // Random start, wrap around: equal loads -> callers break tie differently,
+        // no herding.
+        let (before, after) = clusters.split_at(rand::random_range(0..clusters.len()));
 
         // Lost claim -> cluster now full, rescan with fresh counts. Each miss = one
         // cluster seen full. Max one attempt per cluster, then Busy.
         let state = std::iter::repeat_with(|| {
-            clusters
+            // Most free wins; tie -> first scanned. Full cluster never beats
+            // starting 0, so `None` = all full.
+            after
                 .iter()
-                .cycle()
-                .skip(start)
-                .take(clusters.len())
-                .map(|c| (c, c.available()))
-                .filter(|&(_, free)| free > 0)
-                .max_by_key(|&(_, free)| free)
-                .map(|(c, _)| c)
+                .chain(before)
+                .fold((0, None), |best, c| {
+                    let free = c.available();
+                    if free > best.0 { (free, Some(c)) } else { best }
+                })
+                .1
         })
         .take(clusters.len())
         .map_while(|candidate| candidate)
         .find(|c| c.try_increment())
         .ok_or(AcquireError::Busy)?;
-        *self
-            .admissions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(format!("{group}/{}", state.name))
-            .or_insert(0) += 1;
-
+        state.record_admission();
         Ok(Permit {
             cluster: Arc::clone(state),
         })
@@ -203,13 +217,11 @@ impl ClusterPool {
     }
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
+    ///
+    /// Carries over reloads that keep the cluster. Not in config -> 0; added back
+    /// -> starts from 0 (Prometheus: ordinary counter reset).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
-        self.admissions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&format!("{group}/{cluster}"))
-            .copied()
-            .unwrap_or(0)
+        self.find(group, cluster).map_or(0, |c| c.admissions())
     }
 
     /// Admin API: change a cluster's capacity at runtime.
@@ -224,11 +236,18 @@ impl ClusterPool {
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
     ///
-    /// Write lock held while new map is built: two concurrent reloads can't both
-    /// start from same old map and drop each other's new clusters.
+    /// Never blocks admissions: they use old map until new one is swapped in. One
+    /// already scanning old map at swap may still take slot on removed cluster, as
+    /// if admitted just before reload; its permit releases into that cluster.
+    /// Reloads serialized: two concurrent ones can't both start from same old map
+    /// and drop each other's new clusters.
     pub fn reload(&self, config: PoolConfig) {
-        let mut groups = self.groups.write().unwrap_or_else(PoisonError::into_inner);
-        *groups = build_groups(config, &groups);
+        let _reloading = self
+            .reloading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new = build_groups(config, &self.groups.load());
+        self.groups.store(Arc::new(new));
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.

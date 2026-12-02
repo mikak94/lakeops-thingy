@@ -273,3 +273,39 @@ fn reload_under_load_respects_cap() {
     assert!(peak <= MAX, "{peak} permits held at once, cap is {MAX}");
     assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
 }
+
+/// Admissions metric: each admission counted exactly once under concurrency,
+/// keeps counting across reload that keeps cluster.
+#[test]
+fn admissions_are_exact_under_concurrency_and_survive_reload() {
+    const THREADS: u64 = 8;
+    const ITERS: u64 = 10_000;
+
+    let config = || {
+        PoolConfig::default().group(
+            GROUP,
+            vec![
+                ClusterConfig::new("trino-1", 1_000_000),
+                ClusterConfig::new("trino-2", 1_000_000),
+            ],
+        )
+    };
+    let pool = ClusterPool::new(config());
+    let total = || pool.admissions(GROUP, "trino-1") + pool.admissions(GROUP, "trino-2");
+
+    thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                for _ in 0..ITERS {
+                    drop(pool.try_acquire(GROUP).unwrap());
+                }
+            });
+        }
+    });
+    assert_eq!(total(), THREADS * ITERS);
+
+    pool.reload(config());
+    assert_eq!(total(), THREADS * ITERS);
+    drop(pool.try_acquire(GROUP).unwrap());
+    assert_eq!(total(), THREADS * ITERS + 1);
+}
