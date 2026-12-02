@@ -80,13 +80,15 @@ impl ClusterState {
         self.max_running() - self.running()
     }
 
+    /// Take slot if below cap. Check + increment in one CAS: two callers can't
+    /// both grab last slot. Lost race retries on fresh value.
     fn try_increment(&self) -> bool {
-        let current = self.running.load(Ordering::Relaxed);
-        if current >= self.max_running() {
-            return false;
-        }
-        self.running.store(current + 1, Ordering::Relaxed);
-        true
+        let max = self.max_running();
+        self.running
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current < max).then_some(current + 1)
+            })
+            .is_ok()
     }
 
     fn decrement(&self) {

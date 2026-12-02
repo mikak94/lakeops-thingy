@@ -1,0 +1,51 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use admission::{ClusterConfig, ClusterPool, PoolConfig};
+
+const GROUP: &str = "analytics";
+
+fn pool(clusters: &[(&str, u64)]) -> Arc<ClusterPool> {
+    let clusters = clusters
+        .iter()
+        .map(|&(name, max)| ClusterConfig::new(name, max))
+        .collect();
+    ClusterPool::new(PoolConfig::default().group(GROUP, clusters))
+}
+
+/// Many threads race on small cluster: never over cap, counter back to 0 after.
+#[test]
+fn concurrent_admission_respects_cap_and_returns_to_zero() {
+    const MAX: u64 = 4;
+    const THREADS: usize = 12;
+    const ITERS: usize = 20_000;
+
+    let pool = pool(&[("trino-1", MAX)]);
+    let held = AtomicU64::new(0);
+    let peak = AtomicU64::new(0);
+    let barrier = Barrier::new(THREADS);
+
+    thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                barrier.wait();
+                for _ in 0..ITERS {
+                    let Ok(permit) = pool.try_acquire(GROUP) else {
+                        continue;
+                    };
+                    let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::hint::spin_loop();
+                    held.fetch_sub(1, Ordering::SeqCst);
+                    permit.release();
+                }
+            });
+        }
+    });
+
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak <= MAX, "{peak} permits held at once, cap is {MAX}");
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+    assert!(pool.try_acquire(GROUP).is_ok(), "pool wedged after the run");
+}
