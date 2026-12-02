@@ -76,8 +76,9 @@ impl ClusterState {
         self.max_running.load(Ordering::Relaxed)
     }
 
+    /// Free slots. Over cap (e.g. cap just lowered) = 0, not wrap to "nearly empty".
     fn available(&self) -> u64 {
-        self.max_running() - self.running()
+        self.max_running().saturating_sub(self.running())
     }
 
     /// Take slot if below cap. Check + increment in one CAS: two callers can't

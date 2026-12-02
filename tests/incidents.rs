@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use admission::{ClusterConfig, ClusterPool, PoolConfig};
+use admission::{AcquireError, ClusterConfig, ClusterPool, Permit, PoolConfig};
 
 const GROUP: &str = "analytics";
 
@@ -48,4 +48,30 @@ fn concurrent_admission_respects_cap_and_returns_to_zero() {
     assert!(peak <= MAX, "{peak} permits held at once, cap is {MAX}");
     assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
     assert!(pool.try_acquire(GROUP).is_ok(), "pool wedged after the run");
+}
+
+/// Cap cut below running: no panic, cluster not "free". New queries go to idle
+/// cluster; busy one takes traffic again only once under new cap.
+#[test]
+fn cap_cut_below_running_routes_to_idle_cluster() {
+    let pool = pool(&[("busy", 40), ("idle", 0)]);
+    let mut on_busy: Vec<_> = (0..40).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+    assert!(on_busy.iter().all(|p| p.cluster() == "busy"));
+
+    pool.set_max_running(GROUP, "busy", 10);
+    pool.set_max_running(GROUP, "idle", 10);
+
+    let on_idle: Vec<_> = (0..10)
+        .map(|_| {
+            pool.try_acquire(GROUP)
+                .expect("idle cluster has free slots")
+        })
+        .collect();
+    assert!(on_idle.iter().all(|p| p.cluster() == "idle"));
+    assert_eq!(pool.try_acquire(GROUP).err(), Some(AcquireError::Busy));
+
+    // Drain busy to 9: takes exactly one more.
+    on_busy.drain(..31).for_each(Permit::release);
+    assert_eq!(pool.running(GROUP, "busy"), Some(9));
+    assert_eq!(pool.try_acquire(GROUP).unwrap().cluster(), "busy");
 }

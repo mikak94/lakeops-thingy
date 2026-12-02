@@ -7,7 +7,7 @@ Before touching any logic, I switched the crate to edition 2024, ran `cargo fmt`
 | Incident | Root cause | Reproducing test | Fix |
 |----------|------------|------------------|-----|
 | INC-1 | `try_increment` checks the cap and increments `running` as separate steps, so concurrent admissions overwrite each other | `concurrent_admission_respects_cap_and_returns_to_zero` | Claim the slot with one compare-and-swap |
-| INC-2 | | | |
+| INC-2 | `available()` computes `max_running - running`, which underflows once the cap is cut below the running count | `cap_cut_below_running_routes_to_idle_cluster` | Saturate at 0 free slots |
 | INC-3 | | | |
 | INC-4 | | | |
 
@@ -24,6 +24,19 @@ All tests are in `tests/incidents.rs`. I wrote each one first and watched it fai
 **Fix.** I made the check and the increment one compare-and-swap: `try_update(|r| (r < max).then_some(r + 1))`. A caller that loses the race retries against the fresh value, so it only fails when the cluster really is at its cap.
 
 **Test.** In `concurrent_admission_respects_cap_and_returns_to_zero`, 12 threads each do 20k acquire/release cycles against a cap of 4. I check that no more than 4 permits are ever held at once, that `running` comes back to exactly 0, and that the pool still admits afterwards. On the old code the debug build panicked on the subtraction in `available()`, and the release build ended with `running` a few below `u64::MAX`.
+
+### INC-2: Capacity cut
+
+**Root cause.** `available()` computed `max_running - running`. When the cap went from 40 to 10 with 40 queries running, that went negative:
+
+- **Debug build (staging):** the subtraction panicked and took the pod down.
+- **Release build (production):** it wrapped to a huge number. The overloaded cluster then looked like the emptiest one in the group, so it was always picked, its `try_increment` always failed, and the group answered Busy while its other clusters sat idle.
+
+The same underflow is also part of INC-1's wedge: once `running` had wrapped, `available()` wrapped too, and that cluster kept winning the selection.
+
+**Fix.** I switched it to `saturating_sub`. A cluster running above its cap has 0 free slots and gets skipped until it drains.
+
+**Test.** In `cap_cut_below_running_routes_to_idle_cluster`, a busy cluster has 40 running and gets cut to 10, while an idle cluster gets raised to 10. The next 10 queries must go to the idle cluster, and the 11th gets Busy because the group really is full now. The busy cluster only takes traffic again once it has drained below its new cap. On the old code the debug build panicked with "attempt to subtract with overflow", and the release build returned Busy on the very first query after the cut.
 
 ## Part 2: Performance
 
