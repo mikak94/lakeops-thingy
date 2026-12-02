@@ -1,6 +1,6 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -308,4 +308,170 @@ fn admissions_are_exact_under_concurrency_and_survive_reload() {
     assert_eq!(total(), THREADS * ITERS);
     drop(pool.try_acquire(GROUP).unwrap());
     assert_eq!(total(), THREADS * ITERS + 1);
+}
+
+/// Admitted during fetch: kept. Only engine-vs-before diff applied, not
+/// engine's answer as is.
+#[tokio::test]
+async fn reconcile_keeps_admissions_made_during_fetch() {
+    let pool = pool(&[("trino-1", 10)]);
+    let held: Vec<_> = (0..5).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+    let admitted_during_fetch = Mutex::new(Vec::new());
+
+    pool.reconcile(GROUP, "trino-1", || async {
+        // Engine counted its 5; 2 more admitted before it answers.
+        admitted_during_fetch
+            .lock()
+            .unwrap()
+            .extend((0..2).map(|_| pool.try_acquire(GROUP).unwrap()));
+        5
+    })
+    .await;
+
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(7));
+    drop((held, admitted_during_fetch));
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+}
+
+/// Finished during fetch: not counted again.
+#[tokio::test]
+async fn reconcile_keeps_releases_made_during_fetch() {
+    let pool = pool(&[("trino-1", 10)]);
+    let mut held: Vec<_> = (0..5).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+    let finishing: Vec<_> = held.drain(..2).collect();
+
+    pool.reconcile(GROUP, "trino-1", || async move {
+        // Engine counted 5; 2 of them finish before it answers.
+        drop(finishing);
+        5
+    })
+    .await;
+
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(3));
+}
+
+/// Traffic during fetch doesn't stop reconcile freeing leaked slots.
+#[tokio::test]
+async fn reconcile_frees_leaked_slots_despite_admissions_during_fetch() {
+    let pool = pool(&[("trino-1", 10)]);
+    let _running: Vec<_> = (0..2).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+    for _ in 0..3 {
+        std::mem::forget(pool.try_acquire(GROUP).unwrap());
+    }
+    let admitted_during_fetch = Mutex::new(Vec::new());
+
+    pool.reconcile(GROUP, "trino-1", || async {
+        // Gateway counts 5; engine counts its 2, then 1 more admitted.
+        admitted_during_fetch
+            .lock()
+            .unwrap()
+            .push(pool.try_acquire(GROUP).unwrap());
+        2
+    })
+    .await;
+
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(3));
+}
+
+/// Gateway counts queries engine isn't running (leaked slot): reconcile frees
+/// them, wakes waiters.
+#[tokio::test]
+async fn reconcile_corrects_drift_and_wakes_waiters() {
+    let pool = pool(&[("trino-1", 1)]);
+    std::mem::forget(pool.try_acquire(GROUP).unwrap());
+
+    let waiter = {
+        let pool = Arc::clone(&pool);
+        tokio::spawn(async move { pool.acquire_timeout(GROUP, Duration::from_secs(5)).await })
+    };
+    while pool.queued(GROUP) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    pool.reconcile(GROUP, "trino-1", || async { 0 }).await;
+
+    let permit = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("waiter was not woken by the freed slot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(permit.cluster(), "trino-1");
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(1));
+}
+
+/// Reconcile lowered count to engine's; permits it accounted for still release.
+/// Count stops at 0, no wrap.
+#[tokio::test]
+async fn release_after_downward_correction_does_not_wrap() {
+    let pool = pool(&[("trino-1", 4)]);
+    let held: Vec<_> = (0..3).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+
+    // Engine already finished these; permits drop later.
+    pool.reconcile(GROUP, "trino-1", || async { 0 }).await;
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+
+    drop(held);
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+    assert!(pool.try_acquire(GROUP).is_ok());
+}
+
+/// Two overlapping reconciles of same cluster: one correction, not drift
+/// corrected twice.
+#[tokio::test]
+async fn overlapping_reconciles_apply_one_correction() {
+    let pool = pool(&[("trino-1", 10)]);
+    let _running: Vec<_> = (0..2).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+    for _ in 0..3 {
+        std::mem::forget(pool.try_acquire(GROUP).unwrap());
+    }
+    // Gateway counts 5; engine runs 2.
+    let engine_answers = tokio::sync::Notify::new();
+
+    let slow = pool.reconcile(GROUP, "trino-1", || async {
+        engine_answers.notified().await;
+        2
+    });
+    let fast = async {
+        pool.reconcile(GROUP, "trino-1", || async { 2 }).await;
+        engine_answers.notify_one();
+    };
+    tokio::join!(slow, fast);
+
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(2));
+}
+
+/// Reconcile dropped mid-fetch doesn't block later ones.
+#[tokio::test(start_paused = true)]
+async fn cancelled_reconcile_does_not_block_the_next_one() {
+    let pool = pool(&[("trino-1", 1)]);
+    std::mem::forget(pool.try_acquire(GROUP).unwrap());
+
+    let stuck = pool.reconcile(GROUP, "trino-1", std::future::pending::<u64>);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stuck)
+            .await
+            .is_err()
+    );
+
+    pool.reconcile(GROUP, "trino-1", || async { 0 }).await;
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+}
+
+/// Engine reports more than cap: count not pushed past it. Count already above
+/// lowered cap: not cut down to it.
+#[tokio::test]
+async fn reconcile_never_raises_count_above_cap() {
+    let pool = pool(&[("trino-1", 4)]);
+    pool.reconcile(GROUP, "trino-1", || async { 100 }).await;
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(4));
+    pool.reconcile(GROUP, "trino-1", || async { 0 }).await;
+
+    let held: Vec<_> = (0..4).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+    pool.set_max_running(GROUP, "trino-1", 2);
+    // Engine runs 2 of its own on top of gateway's 4.
+    pool.reconcile(GROUP, "trino-1", || async { 6 }).await;
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(4));
+
+    drop(held);
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
 }

@@ -88,13 +88,13 @@ Machine (CPU and core count): Apple M3 Pro, 12 cores (6 performance, 6 efficienc
 
 | Bench | Before | After |
 |-------|--------|-------|
-| acquire_release/1  | 490 ns | 30.6 ns |
-| acquire_release/4  | 1.01 µs | 145 ns |
-| acquire_release/16 | 6.17 µs | 0.72 µs |
+| acquire_release/1  | 490 ns | 30.2 ns |
+| acquire_release/4  | 1.01 µs | 150 ns |
+| acquire_release/16 | 6.17 µs | 0.80 µs |
 
 I ran `cargo bench` on the starter code, with default settings, before changing anything. That is the "Before" column; I put the full output in the appendix at the end. "After" is the same bench, default settings, on the current code.
 
-At 16 threads that's 8.6× the starter's throughput (target: 3×).
+At 16 threads that's 7.7× the starter's throughput (target: 3×).
 
 **The baseline's multi-thread numbers measure a wedged pool.** After the correctness fixes, the bench looked about 2× *slower* at 4 and 16 threads than the baseline. Benchmarking after each fix put the whole jump on the compare-and-swap in `try_increment`. So I counted results for the bench's own workload, run against the starter code:
 
@@ -263,6 +263,47 @@ A lost wakeup would be a rare race, so I ran `tests/waiting.rs` 50 times in rele
 ## Part 4: Global admission across 6 pods
 
 ## Bonus: INC-5 and INC-6
+
+### INC-5: Reconcile makes the counters less accurate
+
+**Root cause.** `reconcile` awaited the slow fetch from the engine, then *stored* the answer as the new count. Every admission and release during the fetch got overwritten:
+
+- **Admissions lost:** a query admitted during the fetch is still running, but the stored value doesn't count it, so the cluster can take one more than its cap.
+- **Releases lost:** a query that finished during the fetch is counted again, so its slot is held until the next reconcile.
+
+Under load, many queries come and go during every fetch, so the correction made the counter worse. Overwriting also broke it a second way. When the engine reports fewer queries than the gateway, because some finished on the engine before their permits dropped, the count is set lower, those permits then release, and the count goes below zero and wraps. That wedges the cluster like INC-1.
+
+**Fix.**
+
+- **Delta instead of overwrite.** `reconcile` reads `running` just before the fetch. Afterwards it applies `engine − before` to the *current* count, in one atomic update, so every change made in the meantime is kept.
+- **`decrement` stops at 0.** A downward correction leaves outstanding permits that will still release, so `decrement` is now a compare-and-swap with `checked_sub` instead of `fetch_sub`.
+- **Never above the cap.** An engine can report more queries than `max_running`, for example ones from other clients. A correction never raises `running` past the cap, so such a cluster just reads as full. A count already above the cap, because the cap was lowered, isn't cut down to it either; its permits drain it as usual. That's one `min(max(cap, r))` in the same atomic update.
+- **Waiters are woken** when a correction lowers the count, since that frees slots.
+- **One reconcile per cluster at a time.** With deltas, two overlapping reconciles would each apply the same correction and count the drift twice. A per-cluster flag makes an overlapping call return without fetching. A guard clears the flag on drop, so a cancelled reconcile doesn't block the next one.
+- **Unknown clusters.** Nothing is fetched for a cluster that isn't in the current config. Before, the slow fetch ran and its answer was thrown away.
+
+**What I assume about `fetch`.** The engine's answer is its count at the moment `fetch` is called; I wrote that into the doc comment. Under that contract the delta is exact. If an engine counts later during the fetch, the result is off by the traffic between those two points, but that error doesn't build up, because the next reconcile measures against the engine again.
+
+I also tried the opposite assumption, that the engine counts at some unknown point during the fetch. That version tracked admissions and releases during the fetch and applied only the part of the correction that held for every possible point. It never overshoots, but it under-corrects in the ordinary case. Say the gateway counts 5, of which 3 are real queries and 2 are leaked slots; during the fetch 2 queries are admitted and 1 finishes; the engine says 3. The delta gives 4, which is right. The cautious version gave 5, because it couldn't rule out that the engine counted late. It also needed a `releases` counter on the release path. I went back to the delta.
+
+**Guarantee.** Given the engine's count at the moment `fetch` is called, the result is exact. It stays within `0 ..= max(max_running, current count)`, and every admission and release made during the fetch is kept.
+
+**Tests.**
+
+| Test | Checks | On the old code |
+|---|---|---|
+| `reconcile_keeps_admissions_made_during_fetch` | 5 held, 2 admitted during the fetch, engine says 5 → 7 | 5 |
+| `reconcile_keeps_releases_made_during_fetch` | 5 held, 2 finish during the fetch, engine says 5 → 3 | 5 |
+| `reconcile_frees_leaked_slots_despite_admissions_during_fetch` | 3 leaked slots, 1 admitted during the fetch, engine says 2 → 3 | 2 |
+| `reconcile_corrects_drift_and_wakes_waiters` | a leaked slot is freed and a waiting caller gets it within 1 s | the waiter was never woken |
+| `release_after_downward_correction_does_not_wrap` | correct down to 0, then 3 permits release → still 0 | `u64::MAX − 2` |
+| `reconcile_never_raises_count_above_cap` | engine says 100 with a cap of 4 → 4; 4 held, cap lowered to 2, engine says 6 → stays 4 | 100 |
+| `overlapping_reconciles_apply_one_correction` | two overlapping reconciles correct the drift once | passed |
+| `cancelled_reconcile_does_not_block_the_next_one` | a reconcile dropped mid-fetch doesn't block the next | passed |
+
+The last two passed on the old code, because overwriting can't double-count; they guard the new design. To check they'd catch a broken guard, I broke it both ways in a throwaway copy. With no guard, the overlap test saw the count drop to 0 instead of 2. With a guard that's never cleared, the next reconcile was blocked and the count stayed at 1.
+
+**Bench.** The compare-and-swap in `decrement` costs a little under contention: 145 → 150 ns at 4 threads, and 16 threads went from about 0.72 to 0.80 µs, inside that column's noise. One thread is unchanged at 30 ns.
 
 ### INC-6: Caps exceeded and counts reset during reloads
 

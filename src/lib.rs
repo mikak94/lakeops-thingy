@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -120,6 +120,8 @@ struct ClusterState {
     admissions: AtomicU64,
     /// Group's waiters, woken when a slot here is freed.
     waiters: Arc<Waiters>,
+    /// Set while a `reconcile` of this cluster is in flight.
+    reconciling: AtomicBool,
 }
 
 impl ClusterState {
@@ -130,6 +132,7 @@ impl ClusterState {
             running: AtomicU64::new(0),
             admissions: AtomicU64::new(0),
             waiters,
+            reconciling: AtomicBool::new(false),
         }
     }
 
@@ -169,8 +172,42 @@ impl ClusterState {
         self.admissions.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Give one slot back. Stops at 0: after `reconcile` lowered count to
+    /// engine's, permits it accounted for still release.
     fn decrement(&self) {
-        self.running.fetch_sub(1, Ordering::Relaxed);
+        let _ = self
+            .running
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_sub(1));
+    }
+
+    /// Shift `running` by `target - before` on top of current value -> changes
+    /// since `before` was read are kept. Floor 0. Never raised above cap; already
+    /// above (cap lowered) -> not raised further, not cut to cap either.
+    /// Returns whether count went down.
+    fn correct(&self, before: u64, target: u64) -> bool {
+        let cap = self.max_running();
+        self.running
+            .update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+                r.saturating_add(target)
+                    .saturating_sub(before)
+                    .min(cap.max(r))
+            });
+        target < before
+    }
+
+    /// Mark reconcile of this cluster in flight until guard dropped. `None` if
+    /// one already is.
+    fn begin_reconcile(&self) -> Option<Reconciling<'_>> {
+        (!self.reconciling.swap(true, Ordering::Acquire)).then_some(Reconciling(&self.reconciling))
+    }
+}
+
+/// Clears `ClusterState::reconciling`, also when reconcile is cancelled.
+struct Reconciling<'a>(&'a AtomicBool);
+
+impl Drop for Reconciling<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -362,16 +399,34 @@ impl ClusterPool {
         }
     }
 
-    /// Bonus: correct a cluster's running counter against the engine's own count.
+    /// Correct a cluster's running counter against the engine's own count.
     /// `fetch` asks the engine how many queries it is running; it is slow.
+    ///
+    /// Engine's answer = its count when `fetch` is called. Traffic continues during
+    /// `fetch`, so answer not stored as is: diff between answer and count read just
+    /// before `fetch` applied to current count -> every change in between kept.
+    ///
+    /// Never raises count above `max_running`: engine reporting more than cap reads
+    /// as full. Count already above cap (cap lowered) not cut to it; drains as usual.
+    ///
+    /// Downward correction frees slots -> wakes waiters. Overlapping reconcile of
+    /// same cluster returns without fetching (both would correct same drift).
+    /// Cluster not in current config: nothing fetched.
     pub async fn reconcile<F, Fut>(&self, group: &str, cluster: &str, fetch: F)
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = u64>,
     {
+        let Some(state) = self.find(group, cluster) else {
+            return;
+        };
+        let Some(_reconciling) = state.begin_reconcile() else {
+            return;
+        };
+        let before = state.running();
         let target = fetch().await;
-        if let Some(state) = self.find(group, cluster) {
-            state.running.store(target, Ordering::Relaxed);
+        if state.correct(before, target) {
+            state.waiters.capacity_changed();
         }
     }
 }
