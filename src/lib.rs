@@ -76,6 +76,10 @@ impl ClusterState {
         self.max_running.load(Ordering::Relaxed)
     }
 
+    fn set_max_running(&self, max_running: u64) {
+        self.max_running.store(max_running, Ordering::Relaxed);
+    }
+
     /// Free slots. Over cap (e.g. cap just lowered) = 0, not wrap to "nearly empty".
     fn available(&self) -> u64 {
         self.max_running().saturating_sub(self.running())
@@ -97,8 +101,11 @@ impl ClusterState {
     }
 }
 
+/// Each group's clusters, in config order.
+type Groups = HashMap<String, Vec<Arc<ClusterState>>>;
+
 pub struct ClusterPool {
-    groups: RwLock<HashMap<String, Vec<Arc<ClusterState>>>>,
+    groups: RwLock<Groups>,
     admissions: Mutex<HashMap<String, u64>>,
 }
 
@@ -106,7 +113,7 @@ impl ClusterPool {
     #[must_use]
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
-            groups: RwLock::new(build_groups(config)),
+            groups: RwLock::new(build_groups(config, &Groups::new())),
             admissions: Mutex::new(HashMap::new()),
         })
     }
@@ -208,7 +215,7 @@ impl ClusterPool {
     /// Admin API: change a cluster's capacity at runtime.
     pub fn set_max_running(&self, group: &str, cluster: &str, max_running: u64) {
         if let Some(state) = self.find(group, cluster) {
-            state.max_running.store(max_running, Ordering::Relaxed);
+            state.set_max_running(max_running);
         }
     }
 
@@ -216,8 +223,12 @@ impl ClusterPool {
     ///
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
+    ///
+    /// Write lock held while new map is built: two concurrent reloads can't both
+    /// start from same old map and drop each other's new clusters.
     pub fn reload(&self, config: PoolConfig) {
-        *self.groups.write().unwrap_or_else(PoisonError::into_inner) = build_groups(config);
+        let mut groups = self.groups.write().unwrap_or_else(PoisonError::into_inner);
+        *groups = build_groups(config, &groups);
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -234,14 +245,25 @@ impl ClusterPool {
     }
 }
 
-fn build_groups(config: PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
+/// Group map for `config`. Cluster already in `current` (same group, name) keeps
+/// its state -> running count carries over, takes new `max_running`. Others start
+/// empty. Clusters gone from `config` dropped; in-flight permits keep their state
+/// alive and release into it.
+fn build_groups(config: PoolConfig, current: &Groups) -> Groups {
     config
         .groups
         .into_iter()
         .map(|(group, clusters)| {
+            let existing = current.get(&group).map_or(&[][..], Vec::as_slice);
             let states = clusters
                 .into_iter()
-                .map(|c| Arc::new(ClusterState::new(c)))
+                .map(|cluster| {
+                    let Some(state) = existing.iter().find(|s| s.name == cluster.name) else {
+                        return Arc::new(ClusterState::new(cluster));
+                    };
+                    state.set_max_running(cluster.max_running);
+                    Arc::clone(state)
+                })
                 .collect();
             (group, states)
         })

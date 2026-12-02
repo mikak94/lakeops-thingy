@@ -172,3 +172,104 @@ fn explicit_release_returns_slot_once() {
     first.release();
     assert_eq!(pool.running(GROUP, "trino-1"), Some(1));
 }
+
+/// Reload keeps cluster -> keeps running count. Cap holds for pre-reload
+/// queries; their release brings it to 0.
+#[test]
+fn reload_keeps_running_count_of_surviving_clusters() {
+    let config = || PoolConfig::default().group(GROUP, vec![ClusterConfig::new("trino-1", 2)]);
+    let pool = ClusterPool::new(config());
+    let permits: Vec<_> = (0..2).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+
+    pool.reload(config());
+
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(2));
+    assert_eq!(pool.try_acquire(GROUP).err(), Some(AcquireError::Busy));
+    drop(permits);
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+}
+
+/// New cap from reload applies on top of queries already running.
+#[test]
+fn reload_applies_new_cap_to_surviving_cluster() {
+    let pool = pool(&[("trino-1", 2)]);
+    let mut permits: Vec<_> = (0..2).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+
+    pool.reload(PoolConfig::default().group(GROUP, vec![ClusterConfig::new("trino-1", 3)]));
+
+    permits.push(pool.try_acquire(GROUP).expect("one slot was added"));
+    assert_eq!(pool.try_acquire(GROUP).err(), Some(AcquireError::Busy));
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(3));
+}
+
+/// Removed cluster: no new queries, in-flight ones still release. Added
+/// cluster: traffic at once. Kept cluster: stays full.
+#[test]
+fn reload_adds_and_removes_clusters() {
+    let pool = pool(&[("removed", 1), ("kept", 1)]);
+    let before: Vec<_> = (0..2).map(|_| pool.try_acquire(GROUP).unwrap()).collect();
+
+    pool.reload(PoolConfig::default().group(
+        GROUP,
+        vec![
+            ClusterConfig::new("kept", 1),
+            ClusterConfig::new("added", 1),
+        ],
+    ));
+
+    assert_eq!(pool.running(GROUP, "removed"), None);
+    assert_eq!(pool.running(GROUP, "kept"), Some(1));
+    let after = pool.try_acquire(GROUP).unwrap();
+    assert_eq!(after.cluster(), "added");
+    assert_eq!(pool.try_acquire(GROUP).err(), Some(AcquireError::Busy));
+
+    drop(before);
+    assert_eq!(pool.running(GROUP, "kept"), Some(0));
+    assert_eq!(pool.running(GROUP, "added"), Some(1));
+}
+
+/// Same config reloaded non-stop during admissions: never over cap.
+#[test]
+fn reload_under_load_respects_cap() {
+    const MAX: u64 = 1;
+    const THREADS: usize = 8;
+    const ITERS: usize = 20_000;
+
+    let config = || PoolConfig::default().group(GROUP, vec![ClusterConfig::new("trino-1", MAX)]);
+    let pool = ClusterPool::new(config());
+    let held = AtomicU64::new(0);
+    let peak = AtomicU64::new(0);
+    let done = AtomicU64::new(0);
+    let barrier = Barrier::new(THREADS + 1);
+
+    thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                barrier.wait();
+                for _ in 0..ITERS {
+                    let Ok(permit) = pool.try_acquire(GROUP) else {
+                        continue;
+                    };
+                    let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    for _ in 0..100 {
+                        std::hint::spin_loop();
+                    }
+                    held.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        s.spawn(|| {
+            barrier.wait();
+            while done.load(Ordering::SeqCst) < THREADS as u64 {
+                pool.reload(config());
+            }
+        });
+    });
+
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak <= MAX, "{peak} permits held at once, cap is {MAX}");
+    assert_eq!(pool.running(GROUP, "trino-1"), Some(0));
+}

@@ -128,6 +128,30 @@ Why the `rand` dependency. My first version was a hand-rolled xorshift generator
 
 ## Bonus: INC-5 and INC-6
 
+### INC-6: Caps exceeded and counts reset during reloads
+
+**Root cause.** `reload` built a fresh `ClusterState` for every cluster, so every surviving cluster's `running` went back to 0. The cluster then accepted a full cap's worth of new queries on top of the ones already running, so it briefly ran above its cap, and the dashboards showed the count reset to zero. On top of that, the old permits released into the new state by name, which decremented 0 and wrapped. That second part is already gone, because permits now release into the state that admitted them.
+
+**Fix.** `build_groups(config, &current)` now builds the new map from the current one:
+
+- **Kept clusters.** A cluster that is in both the old and the new config, matched by (group, name), keeps its `Arc<ClusterState>` and with it its count. It takes the new `max_running` from the config.
+- **New clusters** start empty.
+- **Removed clusters** drop out of the map. Their in-flight permits keep the old state alive and release into it.
+- **Locking.** I hold the write lock while the new map is built, so two concurrent reloads can't both start from the same old map and lose each other's new clusters. Reloads are rare, and building the map is a handful of small allocations.
+
+**Guarantee.** A reload never resets the count of a cluster it keeps, so the cap holds across it, and every permit releases exactly once into the state that admitted it.
+
+**Tests.** All four failed on the old code.
+
+| Test | Checks | On the old code |
+|---|---|---|
+| `reload_keeps_running_count_of_surviving_clusters` | a full cluster stays full across a reload and drains to 0 afterwards | count reset to 0 |
+| `reload_applies_new_cap_to_surviving_cluster` | raising the cap from 2 to 3 admits exactly one more query | count reset to 0 |
+| `reload_adds_and_removes_clusters` | a removed cluster reads `None`; an added one takes traffic; a kept one stays full; old permits release cleanly | kept cluster reset to 0 |
+| `reload_under_load_respects_cap` | 8 threads admit while another thread reloads non-stop | 5 permits held against a cap of 1 |
+
+**Known gap.** If a cluster is removed and added back while its old permits are still in flight, it comes back with a fresh state, and its count is too low until those permits finish. Fixing that would mean keeping removed states as `Weak` references and reusing one that is still alive. I left it out: removing and re-adding a cluster within a single query's lifetime is rare.
+
 ## Before shipping, I would still want
 
 -
