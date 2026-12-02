@@ -2,6 +2,8 @@
 
 Before touching any logic, I switched the crate to edition 2024, ran `cargo fmt` over it, and turned on clippy's pedantic lints in `Cargo.toml` for every target, tests and benches included. I keep `cargo fmt --check` and `cargo clippy --all-targets` clean from here on. I also commit `Cargo.lock`, so my benchmark numbers come from pinned dependency versions.
 
+In the same pass I replaced `.unwrap()` on every lock with `.unwrap_or_else(PoisonError::into_inner)`. With `unwrap`, one panic while a lock was held poisoned it, and every later call on the pool panicked too, so the pool stayed unusable until a restart. Recovering is safe here because every critical section is one insert, increment or swap, so a panic can't leave half-written data behind. Since the lock-free rewrite in Part 2, the only lock left is the `Mutex<()>` that serializes `reload`. It guards no data at all, so recovering from poisoning is always safe.
+
 ## Part 1: Incidents
 
 | Incident | Root cause | Reproducing test | Fix |
@@ -262,6 +264,31 @@ A lost wakeup would be a rare race, so I ran `tests/waiting.rs` 50 times in rele
 
 ## Part 4: Global admission across 6 pods
 
+**Design: per-pod grants.** I'd split each cluster's cap into grants, one per pod, kept in etcd.
+
+- Each grant is a key attached to its pod's etcd lease. A transaction keeps a cluster's grants summing to at most `max_running`.
+- A background task in each pod applies the pod's grant as its local `max_running` through `set_max_running`. Admission code doesn't change: a shrunk grant reads as 0 free slots, and a grown one wakes waiters.
+- A pod asks for more when `running` nears its grant, and hands back unused slots after about a second idle.
+- Under contention, every pod is guaranteed at least `max_running / live pods`.
+
+**Hot-path cost: none.** `try_acquire` stays a local compare-and-swap.
+
+- Grant changes are batched per cluster, about every 100 ms, off the hot path.
+- A pod that runs out returns Busy, or `acquire_timeout` waits the 1–5 ms for a larger grant.
+- The real cost is capacity: slots granted to an idle pod can't be used elsewhere until it returns them.
+
+**A pod dies holding slots.** Its lease expires after the TTL, say 10 s, and etcd deletes its grants. Its queries may still be running on the engine. So the allocator also checks the engine's own count, applied as a delta like `reconcile`, and treats queries no live pod accounts for as using slots.
+
+**The network partitions.** A pod that can't reach etcd stops admitting once `last keep-alive + TTL − margin` has passed on its own monotonic clock. That is before etcd can reassign its grant, so two pods never admit against the same slots. If no pod can reach etcd, every grant lapses and the gateway rejects queries: it fails closed. An operator can then switch every pod to a static `max_running / pods` split.
+
+**Deliberately not built:**
+
+- A central counter updated per query: it adds a network round trip and a single point of failure to every query.
+- Redis for the grants: a Lua script can check the sum, but Redis replicates asynchronously, so a failover can lose a grant and hand the same slots to a second pod.
+- My own consensus: etcd's leases and transactions provide it.
+- Global least-loaded routing, and global first-come, first-served ordering for waiters.
+- Automatic fail-open when etcd is down. Pods would disagree about whether it is down, which is exactly when the cap would break.
+
 ## Bonus: INC-5 and INC-6
 
 ### INC-5: Reconcile makes the counters less accurate
@@ -331,7 +358,11 @@ The last two passed on the old code, because overwriting can't double-count; the
 
 ## Before shipping, I would still want
 
--
+- **A [`loom`](https://github.com/tokio-rs/loom) model** of the wake-up path and of `reconcile`. So far the lost-wakeup race and the reconcile guard are covered by stress runs and targeted tests, not by exploring every interleaving.
+- **Engine-by-engine check of the `fetch` contract.** `reconcile` assumes the engine's count is taken when `fetch` is called. I'd confirm what Trino and StarRocks actually report, and when.
+- **Clusters removed and re-added while permits are in flight** reusing their old state, via `Weak` references, so the count isn't too low until those permits finish.
+- **Groups removed and re-added while callers wait** waking those waiters, instead of leaving them on the old group's `Waiters` until they time out.
+- **Benchmarks on the production hardware.** I only measured on the M3; the 128-byte alignment should carry over to x86, but I haven't checked.
 
 ## Appendix: my baseline `cargo bench` output
 
